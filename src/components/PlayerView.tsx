@@ -64,6 +64,8 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const [editAvatar, setEditAvatar] = useState(AVATARS[0].id);
   const [lobbyCheering, setLobbyCheering] = useState(false);
   const [stopShakeKey, setStopShakeKey] = useState(0);
+  const [flashedCatId, setFlashedCatId] = useState<string | null>(null);
+  const [sheetCompleteConfettiKey, setSheetCompleteConfettiKey] = useState(0);
 
   const [stopUnlockLocalMs, setStopUnlockLocalMs] = useState<number>(0);
 
@@ -71,6 +73,9 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const lastRoundSyncedRef = useRef<number>(-1);
   const prevPhaseRef = useRef<string | null>(null);
   const stopRoundTrackedRef = useRef<number>(-1);
+  const prevValidCatsRef = useRef<Set<string>>(new Set());
+  const fullSheetCelebratedRef = useRef<boolean>(false);
+  const stopArmedSoundedRef = useRef<boolean>(false);
   const draftRef = useRef<Record<string, string>>({});
   draftRef.current = draftEntries;
 
@@ -144,9 +149,13 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     if (!room) return;
     if (lastRoundSyncedRef.current !== room.roundIndex) {
       lastRoundSyncedRef.current = room.roundIndex;
+      prevValidCatsRef.current = new Set();
+      fullSheetCelebratedRef.current = false;
+      stopArmedSoundedRef.current = false;
       setDraftEntries({});
       setSavedNotice('');
       setLinkPickUid(null);
+      setSheetCompleteConfettiKey(0);
       void fetchOwnAnswerSheet(roomCode, room.roundIndex, user.uid)
         .then((sheet) => {
           if (sheet?.entries) {
@@ -164,9 +173,11 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       const isLiveTransition = prevPhaseRef.current === 'SPINNING';
       if (isLiveTransition) {
         stopRoundTrackedRef.current = room.roundIndex;
+        stopArmedSoundedRef.current = false;
         setStopUnlockLocalMs(Date.now() + 15_250);
       } else if (stopRoundTrackedRef.current !== room.roundIndex) {
         stopRoundTrackedRef.current = room.roundIndex;
+        stopArmedSoundedRef.current = false;
         const startMs = room.roundServerStartedAt
           ? room.roundServerStartedAt.toMillis()
           : room.roundStartedAt || Date.now();
@@ -249,11 +260,50 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     );
   }, [room, players, answersByUid, currentCategory]);
 
+  // Play crisp audio cue when 15s STOP! buzzer arms on phone
+  const stopWaitMs = stopUnlockLocalMs > 0 ? Math.max(0, stopUnlockLocalMs - nowMs) : 15_250;
+  const stopWaitSec = Math.ceil(stopWaitMs / 1000);
+  const canPressStop = room?.phase === 'PLAYING' && stopWaitSec === 0;
+
+  useEffect(() => {
+    if (canPressStop && room?.settings.allowStopButton && !stopArmedSoundedRef.current) {
+      stopArmedSoundedRef.current = true;
+      sfx.stopArmed();
+    }
+  }, [canPressStop, room?.settings.allowStopButton]);
+
   const handleEntryChange = (categoryId: string, value: string) => {
     if (!room || (room.phase !== 'PLAYING' && room.phase !== 'STOP_COUNTDOWN')) return;
     const next = { ...draftEntries, [categoryId]: value };
     setDraftEntries(next);
     setSavedNotice('Saving...');
+
+    // Live audio + visual pop when a field becomes valid for the first time
+    const trimmed = value.trim();
+    const isNowValid = trimmed.length > 0 && matchesRoundLetter(trimmed, room.currentLetter);
+    const wasValid = prevValidCatsRef.current.has(categoryId);
+    if (isNowValid && !wasValid) {
+      prevValidCatsRef.current.add(categoryId);
+      setFlashedCatId(categoryId);
+      window.setTimeout(() => {
+        setFlashedCatId((curr) => (curr === categoryId ? null : curr));
+      }, 360);
+
+      const allValidCount = room.settings.categories.filter((c) => {
+        const txt = (next[c.id] || '').trim();
+        return txt.length > 0 && matchesRoundLetter(txt, room.currentLetter);
+      }).length;
+
+      if (allValidCount === room.settings.categories.length && !fullSheetCelebratedRef.current) {
+        fullSheetCelebratedRef.current = true;
+        sfx.sheetComplete();
+        setSheetCompleteConfettiKey((k) => k + 1);
+      } else {
+        sfx.fieldValid();
+      }
+    } else if (!isNowValid && wasValid) {
+      prevValidCatsRef.current.delete(categoryId);
+    }
 
     if (saveDebounceRef.current !== null) {
       window.clearTimeout(saveDebounceRef.current);
@@ -263,7 +313,16 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       void saveAnswerSheet(roomCode, targetRound, user.uid, next, false)
         .then(() => setSavedNotice('Saved'))
         .catch(() => setSavedNotice('Locked'));
-    }, 240);
+    }, 220);
+  };
+
+  const jumpToCategory = (categoryId: string) => {
+    sfx.click();
+    const el = document.getElementById(`cat-input-${categoryId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.focus();
+    }
   };
 
   const handleSaveSheetNow = async () => {
@@ -397,13 +456,11 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   }
 
   const secondsLeft = Math.max(0, Math.ceil((room.roundEndsAt - nowMs) / 1000));
-  const stopWaitMs = stopUnlockLocalMs > 0 ? Math.max(0, stopUnlockLocalMs - nowMs) : 15_250;
-  const stopWaitSec = Math.ceil(stopWaitMs / 1000);
   const stopChargePct = Math.min(100, Math.max(0, Math.round(((15_250 - stopWaitMs) / 15_250) * 100)));
-  const canPressStop = room.phase === 'PLAYING' && stopWaitSec === 0;
   const filledCount = room.settings.categories.filter(
     (c) => (draftEntries[c.id] || '').trim().length > 0
   ).length;
+  const allFilled = filledCount === room.settings.categories.length && room.settings.categories.length > 0;
   const myTotalScore = room.scores[user.uid] ?? 0;
   const rankedPlayers = [...players].sort(
     (a, b) => (room.scores[b.ownerId] ?? 0) - (room.scores[a.ownerId] ?? 0)
@@ -422,26 +479,37 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     <main
       key={stopShakeKey > 0 ? `ctrl-${stopShakeKey}` : 'ctrl-base'}
       className={`page-shell-mobile ${stopShakeKey > 0 ? 'stage-shake' : ''}`}
+      style={{ position: 'relative' }}
     >
       {/* Player Mini Header */}
       <div
         className="px-card-dark"
         style={{
-          padding: '0.7rem 0.9rem',
-          marginBottom: '0.9rem',
+          padding: '0.68rem 0.85rem',
+          marginBottom: '0.85rem',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
           gap: '0.6rem',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-          <PixelAvatar avatarId={myPlayer?.avatarId || AVATARS[0].id} size={42} animate="idle" />
-          <div>
-            <div className="font-body" dir="auto" style={{ fontWeight: 800, fontSize: '1rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', minWidth: 0 }}>
+          <PixelAvatar avatarId={myPlayer?.avatarId || AVATARS[0].id} size={40} animate="idle" />
+          <div style={{ minWidth: 0 }}>
+            <div
+              className="font-body"
+              dir="auto"
+              style={{
+                fontWeight: 800,
+                fontSize: '0.98rem',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
               {myPlayer?.name || 'Player'}
             </div>
-            <div className="font-arcade" style={{ fontSize: '0.7rem', color: 'var(--gold)' }}>
+            <div className="font-arcade" style={{ fontSize: '0.68rem', color: 'var(--gold)' }}>
               ROOM {room.roomCode} • <AnimatedCounter value={myTotalScore} suffix=" PTS" />
             </div>
           </div>
@@ -453,9 +521,9 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
 
       {/* LOBBY */}
       {room.phase === 'LOBBY' && (
-        <section className="px-card" style={{ padding: '1.35rem', textAlign: 'center' }}>
+        <section className="px-card" style={{ padding: '1.25rem', textAlign: 'center' }}>
           <span className="px-badge px-badge-unique stamp-pop">YOU ARE IN!</span>
-          <h1 className="font-arcade" style={{ fontSize: '1.28rem', margin: '0.75rem 0 0.35rem' }}>
+          <h1 className="font-arcade" style={{ fontSize: '1.24rem', margin: '0.7rem 0 0.35rem' }}>
             LOOK AT THE TV SCREEN!
           </h1>
           <p className="font-body" style={{ color: 'var(--ink-muted)', marginTop: 0 }}>
@@ -473,7 +541,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               {lobbyCheering && <span className="sprite-speech-bubble">{myAvatarMeta.cheer}</span>}
               <PixelAvatar
                 avatarId={myPlayer?.avatarId || AVATARS[0].id}
-                size={78}
+                size={76}
                 animate={lobbyCheering ? 'celebrate' : 'bounce'}
               />
             </button>
@@ -573,6 +641,10 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       {/* PLAYING & STOP_COUNTDOWN */}
       {(room.phase === 'PLAYING' || room.phase === 'STOP_COUNTDOWN') && (
         <>
+          {sheetCompleteConfettiKey > 0 && (
+            <PixelConfettiBurst triggerKey={sheetCompleteConfettiKey} count={24} />
+          )}
+
           {room.phase === 'STOP_COUNTDOWN' && (
             <div className="stop-alarm-banner" style={{ marginBottom: '0.85rem' }}>
               <MarqueeBulbStrip count={12} mode="alarm" />
@@ -597,7 +669,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                 <div className="font-arcade" style={{ fontSize: '0.68rem' }}>
                   ROUND {room.roundIndex + 1} LETTER
                 </div>
-                <div className="font-pixel" style={{ fontSize: '1.55rem', lineHeight: 1.2, marginTop: '2px' }}>
+                <div className="font-pixel" style={{ fontSize: '1.5rem', lineHeight: 1.2, marginTop: '2px' }}>
                   {room.currentLetter?.display}
                 </div>
               </div>
@@ -611,21 +683,34 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                 >
                   {secondsLeft}s
                 </div>
-                <div className="font-arcade" style={{ fontSize: '0.7rem' }}>
-                  {filledCount}/{room.settings.categories.length} • {savedNotice || 'Ready'}
+                <div className="font-arcade" style={{ fontSize: '0.68rem' }}>
+                  {allFilled ? 'ALL FILLED!' : `${filledCount}/${room.settings.categories.length}`} •{' '}
+                  {savedNotice || 'Ready'}
                 </div>
               </div>
             </div>
-            {/* Live segmented fill indicator inside sticky HUD */}
-            <div className="seg-blocks" style={{ marginTop: '0.55rem' }}>
-              {room.settings.categories.map((cat, idx) => (
-                <span
-                  key={cat.id}
-                  className={`seg-block ${idx < filledCount ? 'filled' : ''} ${
-                    filledCount === room.settings.categories.length ? 'complete' : ''
-                  }`}
-                />
-              ))}
+
+            {/* Interactive Category Jump Bar — tap any icon to jump straight to that blank! */}
+            <div className="phone-cat-jump-row" aria-label="Jump to category">
+              {room.settings.categories.map((cat) => {
+                const val = (draftEntries[cat.id] || '').trim();
+                const hasText = val.length > 0;
+                const letterOk = hasText && matchesRoundLetter(val, room.currentLetter);
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    className={`phone-cat-jump-btn ${
+                      hasText ? (letterOk ? 'jump-ok' : 'jump-warn') : ''
+                    }`}
+                    onClick={() => jumpToCategory(cat.id)}
+                    title={`Jump to ${cat.en}`}
+                  >
+                    <PixelCategoryIcon icon={cat.icon} size={12} />
+                    <span>{cat.en.slice(0, 7)}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -634,13 +719,14 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               const val = draftEntries[cat.id] || '';
               const hasText = val.trim().length > 0;
               const letterOk = !hasText || matchesRoundLetter(val, room.currentLetter);
+              const isFlashing = flashedCatId === cat.id;
 
               return (
                 <div
                   key={cat.id}
                   className={`px-card ${
                     hasText ? (letterOk ? 'answer-card-valid' : 'answer-card-warn') : ''
-                  }`}
+                  } ${isFlashing ? 'answer-card-flash' : ''}`}
                   style={{ padding: '0.8rem 0.9rem' }}
                 >
                   <div
@@ -716,7 +802,11 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                     />
                   )}
                   <span className="stop-charge-label">
-                    {canPressStop ? 'SLAM STOP!' : `ARMING STOP... ${stopWaitSec}s`}
+                    {canPressStop
+                      ? allFilled
+                        ? 'ALL DONE — SLAM STOP!'
+                        : 'SLAM STOP!'
+                      : `ARMING STOP... ${stopWaitSec}s`}
                   </span>
                 </button>
               )}

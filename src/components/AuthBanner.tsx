@@ -44,7 +44,7 @@ export const ArcadeHud: React.FC<ArcadeHudProps> = ({
             <div className="font-pixel" style={{ fontSize: '0.74rem', color: 'var(--gold)' }}>
               ESM FAMIL
             </div>
-            <div className="font-arcade" style={{ fontSize: '0.68rem', color: '#cbd5e8', marginTop: '2px' }}>
+            <div className="font-arcade hud-brand-sub" style={{ fontSize: '0.68rem', color: '#cbd5e8', marginTop: '2px' }}>
               8-BIT FAMILY PARTY
             </div>
           </div>

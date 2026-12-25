@@ -47,6 +47,12 @@ interface HostViewProps {
   onError: (msg: string) => void;
 }
 
+interface LiveFeedEvent {
+  id: number;
+  text: string;
+  tone: 'normal' | 'first' | 'complete' | 'streak';
+}
+
 const DUP_GROUP_LABELS = ['MATCH A', 'MATCH B', 'MATCH C', 'MATCH D'];
 
 export const HostView: React.FC<HostViewProps> = ({
@@ -72,11 +78,26 @@ export const HostView: React.FC<HostViewProps> = ({
   const [wiping, setWiping] = useState(false);
   const [confirmWipe, setConfirmWipe] = useState(false);
 
+  // Realtime live-arena visual & audio tracking
+  const [firstByCategory, setFirstByCategory] = useState<Record<string, string>>({});
+  const [recentTileFills, setRecentTileFills] = useState<Record<string, number>>({});
+  const [playerCallouts, setPlayerCallouts] = useState<Record<string, { text: string; ts: number }>>({});
+  const [streakUids, setStreakUids] = useState<Record<string, number>>({});
+  const [completedConfetti, setCompletedConfetti] = useState<Record<string, number>>({});
+  const [liveFeed, setLiveFeed] = useState<LiveFeedEvent[]>([]);
+
   const prevPlayerCountRef = useRef<number>(0);
   const prevPhaseRef = useRef<string | null>(null);
   const prevSoleTriggerRef = useRef<string>('');
   const lastTickSecRef = useRef<number>(-1);
   const resolvingRef = useRef<boolean>(false);
+  const stopArmedChimedRef = useRef<boolean>(false);
+
+  const prevFilledMapRef = useRef<Record<string, Set<string>>>({});
+  const firstByCategoryRef = useRef<Record<string, string>>({});
+  const playerFillTimesRef = useRef<Record<string, number[]>>({});
+  const feedSeqRef = useRef<number>(1);
+  const trackedArenaRoundRef = useRef<number>(-1);
 
   const joinUrl = useMemo(() => {
     if (typeof window === 'undefined') return '';
@@ -118,6 +139,24 @@ export const HostView: React.FC<HostViewProps> = ({
     };
   }, [roomCode, onError]);
 
+  // Reset live arena trackers whenever a new round starts or spins
+  useEffect(() => {
+    if (!room) return;
+    if (room.phase === 'SPINNING' || trackedArenaRoundRef.current !== room.roundIndex) {
+      trackedArenaRoundRef.current = room.roundIndex;
+      prevFilledMapRef.current = {};
+      firstByCategoryRef.current = {};
+      playerFillTimesRef.current = {};
+      stopArmedChimedRef.current = false;
+      setFirstByCategory({});
+      setRecentTileFills({});
+      setPlayerCallouts({});
+      setStreakUids({});
+      setCompletedConfetti({});
+      setLiveFeed([]);
+    }
+  }, [room?.phase, room?.roundIndex]);
+
   // Trigger dramatic screen-shake on STOP_COUNTDOWN transition
   useEffect(() => {
     if (!room) return;
@@ -142,6 +181,154 @@ export const HostView: React.FC<HostViewProps> = ({
       unsubChal();
     };
   }, [roomCode, roundIndex, Boolean(room), onError]);
+
+  // Realtime category-fill diff engine: light up tiles, fire SFX, callouts, streaks & full-sheet confetti!
+  useEffect(() => {
+    if (!room || (room.phase !== 'PLAYING' && room.phase !== 'STOP_COUNTDOWN')) return;
+
+    const categories = room.settings.categories;
+    const totalCats = categories.length;
+    const now = Date.now();
+
+    const newEvents: LiveFeedEvent[] = [];
+    const tileUpdates: Record<string, number> = {};
+    const calloutUpdates: Record<string, { text: string; ts: number }> = {};
+    const streakUpdates: Record<string, number> = {};
+    const confettiUpdates: Record<string, number> = {};
+    let firstChanged = false;
+
+    let highestSound:
+      | { kind: 'complete' }
+      | { kind: 'streak' }
+      | { kind: 'first'; catIdx: number }
+      | { kind: 'fill'; catIdx: number }
+      | { kind: 'clear' }
+      | null = null;
+
+    const promoteSound = (
+      candidate: NonNullable<typeof highestSound>
+    ) => {
+      const rank = { clear: 1, fill: 2, first: 3, streak: 4, complete: 5 };
+      if (!highestSound || rank[candidate.kind] > rank[highestSound.kind]) {
+        highestSound = candidate;
+      }
+    };
+
+    for (const p of players) {
+      const uid = p.ownerId;
+      const sheet = answersByUid[uid];
+      const prevSet = prevFilledMapRef.current[uid] ?? new Set<string>();
+      const nextSet = new Set<string>();
+
+      categories.forEach((cat, catIdx) => {
+        const hasWord = (sheet?.entries?.[cat.id] || '').trim().length > 0;
+        if (hasWord) {
+          nextSet.add(cat.id);
+          if (!prevSet.has(cat.id)) {
+            // Newly filled category!
+            tileUpdates[`${uid}:${cat.id}`] = now;
+            let isFirst = false;
+            if (!firstByCategoryRef.current[cat.id]) {
+              firstByCategoryRef.current[cat.id] = uid;
+              firstChanged = true;
+              isFirst = true;
+            }
+
+            // Track typing streak (3+ fills within 8 seconds)
+            const recentTimes = (playerFillTimesRef.current[uid] || []).filter(
+              (t) => now - t < 8000
+            );
+            recentTimes.push(now);
+            playerFillTimesRef.current[uid] = recentTimes;
+            const hitStreak = recentTimes.length >= 3;
+
+            const shortCat = cat.en.toUpperCase().slice(0, 12);
+            if (isFirst) {
+              calloutUpdates[uid] = { text: `1ST ${shortCat}!`, ts: now };
+              newEvents.push({
+                id: feedSeqRef.current++,
+                text: `⚡ ${p.name} WAS FIRST ON "${cat.en.toUpperCase()}"!`,
+                tone: 'first',
+              });
+              promoteSound({ kind: 'first', catIdx });
+            } else {
+              calloutUpdates[uid] = { text: `GOT ${shortCat}!`, ts: now };
+              newEvents.push({
+                id: feedSeqRef.current++,
+                text: `✓ ${p.name} filled ${cat.en}`,
+                tone: 'normal',
+              });
+              promoteSound({ kind: 'fill', catIdx });
+            }
+
+            if (hitStreak) {
+              streakUpdates[uid] = now;
+              if (recentTimes.length === 3) {
+                newEvents.push({
+                  id: feedSeqRef.current++,
+                  text: `🔥 ${p.name} IS ON A HOT STREAK!`,
+                  tone: 'streak',
+                });
+                promoteSound({ kind: 'streak' });
+              }
+            }
+          }
+        } else if (prevSet.has(cat.id)) {
+          // Player cleared a previously filled slot
+          promoteSound({ kind: 'clear' });
+        }
+      });
+
+      // Check full sheet completion transition!
+      if (nextSet.size === totalCats && prevSet.size < totalCats && totalCats > 0) {
+        calloutUpdates[uid] = { text: 'ALL DONE!', ts: now };
+        confettiUpdates[uid] = now;
+        newEvents.push({
+          id: feedSeqRef.current++,
+          text: `👑 ${p.name} FILLED ALL ${totalCats} CATEGORIES!`,
+          tone: 'complete',
+        });
+        promoteSound({ kind: 'complete' });
+      }
+
+      prevFilledMapRef.current[uid] = nextSet;
+    }
+
+    if (firstChanged) {
+      setFirstByCategory({ ...firstByCategoryRef.current });
+    }
+    if (Object.keys(tileUpdates).length > 0) {
+      setRecentTileFills((prev) => ({ ...prev, ...tileUpdates }));
+    }
+    if (Object.keys(calloutUpdates).length > 0) {
+      setPlayerCallouts((prev) => ({ ...prev, ...calloutUpdates }));
+    }
+    if (Object.keys(streakUpdates).length > 0) {
+      setStreakUids((prev) => ({ ...prev, ...streakUpdates }));
+    }
+    if (Object.keys(confettiUpdates).length > 0) {
+      setCompletedConfetti((prev) => ({ ...prev, ...confettiUpdates }));
+    }
+    if (newEvents.length > 0) {
+      setLiveFeed((prev) => [...newEvents.reverse(), ...prev].slice(0, 3));
+    }
+
+    // Play highest-priority realtime sound effect
+    if (highestSound) {
+      const sound = highestSound as NonNullable<typeof highestSound>;
+      if (sound.kind === 'complete') {
+        sfx.sheetComplete();
+      } else if (sound.kind === 'streak') {
+        sfx.streakPowerup();
+      } else if (sound.kind === 'first') {
+        sfx.categoryFilled(sound.catIdx, true);
+      } else if (sound.kind === 'fill') {
+        sfx.categoryFilled(sound.catIdx, false);
+      } else if (sound.kind === 'clear') {
+        sfx.categoryCleared();
+      }
+    }
+  }, [answersByUid, players, room?.phase, room?.settings.categories]);
 
   // Subscribe to votes for the currently active courtroom challenge
   const activeChallengeId = room?.review?.activeChallengeId ?? null;
@@ -171,6 +358,29 @@ export const HostView: React.FC<HostViewProps> = ({
   }, [room?.phase, room?.review?.activeChallengeId]);
 
   const isHost = room?.hostUid === hostUid;
+
+  // Chime the exact moment the 15-second STOP! buzzer arms on TV
+  useEffect(() => {
+    if (!room || room.phase !== 'PLAYING' || !room.settings.allowStopButton) return;
+    if (stopArmedChimedRef.current) return;
+    const startRefMs = room.roundServerStartedAt
+      ? room.roundServerStartedAt.toMillis()
+      : room.roundStartedAt || nowMs;
+    if (nowMs - startRefMs >= 15_000) {
+      stopArmedChimedRef.current = true;
+      sfx.stopArmed();
+      setLiveFeed((prev) =>
+        [
+          {
+            id: feedSeqRef.current++,
+            text: '🚨 STOP! BUZZER IS NOW ARMED ON ALL PHONES!',
+            tone: 'streak' as const,
+          },
+          ...prev,
+        ].slice(0, 3)
+      );
+    }
+  }, [room, nowMs]);
 
   // Watch for any player slamming STOP! during PLAYING (cryptographically tied to current roundServerStartedAt)
   useEffect(() => {
@@ -904,7 +1114,7 @@ export const HostView: React.FC<HostViewProps> = ({
         </section>
       )}
 
-      {/* PHASE 3 & 4: PLAYING & STOP_COUNTDOWN */}
+      {/* PHASE 3 & 4: PLAYING & STOP_COUNTDOWN — REALTIME CATEGORY MATRIX ARENA */}
       {(room.phase === 'PLAYING' || room.phase === 'STOP_COUNTDOWN') && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
           {room.phase === 'STOP_COUNTDOWN' && (
@@ -950,6 +1160,7 @@ export const HostView: React.FC<HostViewProps> = ({
 
               {/* Segmented Arcade Timer Clock + Energy Bar */}
               <div
+                className={secondsLeft <= 10 ? 'timer-urgent-frame' : ''}
                 style={{
                   padding: '0.85rem',
                   background: secondsLeft <= 10 ? 'var(--crimson)' : 'var(--ink)',
@@ -965,6 +1176,11 @@ export const HostView: React.FC<HostViewProps> = ({
                 <div className="hp-bar-track">
                   <div className={`hp-bar-fill ${hpBarClass}`} style={{ width: `${timePct}%` }} />
                 </div>
+                {secondsLeft <= 10 && secondsLeft > 0 && (
+                  <div className="font-arcade" style={{ fontSize: '0.72rem', marginTop: '0.45rem', color: 'var(--gold)' }}>
+                    FINAL {secondsLeft} SECONDS!
+                  </div>
+                )}
               </div>
 
               {/* 15s STOP! Arming Progress Gauge */}
@@ -1003,26 +1219,83 @@ export const HostView: React.FC<HostViewProps> = ({
               )}
             </section>
 
-            {/* Right Arena: Live Segmented Player Progress (zero spoilers!) */}
-            <section className="px-card-dark" style={{ padding: '1.45rem' }}>
+            {/* Right Arena: Realtime Spoiler-Free Category Matrix + Radar + Live Ticker */}
+            <section className="px-card-dark" style={{ padding: '1.35rem' }}>
               <div
                 style={{
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   gap: '0.75rem',
-                  marginBottom: '1rem',
+                  marginBottom: '0.85rem',
                   flexWrap: 'wrap',
                 }}
               >
-                <h2 className="font-pixel" style={{ margin: 0, fontSize: '0.94rem', color: 'var(--gold)' }}>
-                  LIVE WRITING ARENA
+                <h2 className="font-pixel" style={{ margin: 0, fontSize: '0.92rem', color: 'var(--gold)' }}>
+                  LIVE CATEGORY RADAR
                 </h2>
-                <span className="font-arcade" style={{ fontSize: '0.76rem', color: '#9fb0cf' }}>
-                  ANSWERS HIDDEN UNTIL REVIEW
-                </span>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <span className="px-badge px-badge-sole" style={{ fontSize: '0.62rem' }}>
+                    GOLD = 1ST TO FILL
+                  </span>
+                  <span className="px-badge px-badge-unique" style={{ fontSize: '0.62rem' }}>
+                    GREEN = FILLED
+                  </span>
+                </div>
               </div>
 
+              {/* Room-Wide Category Radar Summary Strip */}
+              <div className="cat-radar-strip" aria-label="Room-wide category progress">
+                {room.settings.categories.map((cat) => {
+                  const solvedBy = players.filter(
+                    (p) => (answersByUid[p.ownerId]?.entries?.[cat.id] || '').trim().length > 0
+                  ).length;
+                  const allSolved = players.length > 0 && solvedBy === players.length;
+                  return (
+                    <span
+                      key={cat.id}
+                      className={`cat-radar-pill ${
+                        allSolved ? 'radar-all' : solvedBy > 0 ? 'radar-active' : ''
+                      }`}
+                    >
+                      <PixelCategoryIcon icon={cat.icon} size={13} />
+                      <span>{cat.en}</span>
+                      <span>
+                        {solvedBy}/{players.length}
+                      </span>
+                    </span>
+                  );
+                })}
+              </div>
+
+              {/* Live Game-Show Action Ticker */}
+              <div className="live-feed-ticker" aria-live="polite">
+                {liveFeed.length === 0 ? (
+                  <div className="live-feed-item">
+                    <span>⚡</span>
+                    <span>WATCH TILES LIGHT UP IN REALTIME AS PLAYERS TYPE — WORDS STAY SECRET!</span>
+                  </div>
+                ) : (
+                  liveFeed.map((ev) => (
+                    <div
+                      key={ev.id}
+                      className={`live-feed-item ${
+                        ev.tone === 'first'
+                          ? 'feed-first'
+                          : ev.tone === 'complete'
+                            ? 'feed-complete'
+                            : ev.tone === 'streak'
+                              ? 'feed-streak'
+                              : ''
+                      }`}
+                    >
+                      {ev.text}
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {/* Per-Player Realtime Category Matrix Cards */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 {players.map((p) => {
                   const sheet = answersByUid[p.ownerId];
@@ -1030,68 +1303,116 @@ export const HostView: React.FC<HostViewProps> = ({
                   const filledCount = room.settings.categories.filter(
                     (c) => (sheet?.entries?.[c.id] || '').trim().length > 0
                   ).length;
-                  const isComplete = filledCount === totalCats;
+                  const isComplete = filledCount === totalCats && totalCats > 0;
                   const isLocked = Boolean(sheet?.submitted);
+                  const callout = playerCallouts[p.ownerId];
+                  const showCallout = callout && nowMs - callout.ts < 2200;
+                  const onStreak = Boolean(streakUids[p.ownerId] && nowMs - streakUids[p.ownerId] < 7000);
+                  const justScored = Boolean(callout && nowMs - callout.ts < 900);
 
                   return (
                     <div
                       key={p.ownerId}
-                      style={{
-                        background: '#0e162b',
-                        border: '3px solid var(--ink)',
-                        padding: '0.78rem 0.95rem',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '0.9rem',
-                      }}
+                      className={`player-arena-card ${
+                        isComplete ? 'card-all-done' : justScored ? 'card-just-scored' : ''
+                      }`}
                     >
-                      <PixelAvatar
-                        avatarId={p.avatarId}
-                        size={48}
-                        animate={isComplete || isLocked ? 'celebrate' : filledCount > 0 ? 'bounce' : 'idle'}
-                      />
-                      <div style={{ flex: 1 }}>
-                        <div
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            marginBottom: '0.45rem',
-                            gap: '0.5rem',
-                            flexWrap: 'wrap',
-                          }}
-                        >
-                          <div style={{ display: 'inline-flex', alignItems: 'center' }}>
-                            <span className="font-body" dir="auto" style={{ fontWeight: 800, fontSize: '1.04rem' }}>
-                              {p.name}
-                            </span>
-                            {!isLocked && !isComplete && (
-                              <span className="typing-dots" aria-label="typing">
-                                <span />
-                                <span />
-                                <span />
-                              </span>
-                            )}
-                          </div>
-                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
-                            {isLocked && <span className="px-badge px-badge-sole">LOCKED!</span>}
-                            <span className="font-arcade" style={{ fontSize: '0.82rem', color: 'var(--gold)' }}>
-                              {filledCount} / {totalCats}
-                            </span>
-                          </div>
+                      {completedConfetti[p.ownerId] && (
+                        <PixelConfettiBurst triggerKey={completedConfetti[p.ownerId]} count={18} />
+                      )}
+
+                      <div className="player-arena-top">
+                        <div className="player-avatar-callout-wrap">
+                          {showCallout && (
+                            <span className="player-mini-callout">{callout.text}</span>
+                          )}
+                          <PixelAvatar
+                            avatarId={p.avatarId}
+                            size={48}
+                            animate={
+                              isComplete || isLocked || justScored
+                                ? 'celebrate'
+                                : filledCount > 0
+                                  ? 'bounce'
+                                  : 'idle'
+                            }
+                            showCrown={isComplete}
+                          />
                         </div>
 
-                        {/* Segmented 1-block-per-category pixel meter */}
-                        <div className="seg-blocks" aria-label={`${filledCount} of ${totalCats} filled`}>
-                          {room.settings.categories.map((cat, idx) => (
-                            <span
-                              key={cat.id}
-                              className={`seg-block ${idx < filledCount ? 'filled' : ''} ${
-                                isComplete ? 'complete' : ''
-                              }`}
-                            />
-                          ))}
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: '0.5rem',
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                              <span className="font-body" dir="auto" style={{ fontWeight: 800, fontSize: '1.04rem' }}>
+                                {p.name}
+                              </span>
+                              {onStreak && (
+                                <span className="px-badge streak-badge" style={{ fontSize: '0.6rem' }}>
+                                  HOT STREAK!
+                                </span>
+                              )}
+                              {!isLocked && !isComplete && (
+                                <span className="typing-dots" aria-label="typing">
+                                  <span />
+                                  <span />
+                                  <span />
+                                </span>
+                              )}
+                            </div>
+
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
+                              {isComplete && (
+                                <span className="px-badge px-badge-sole stamp-pop" style={{ fontSize: '0.62rem' }}>
+                                  FULL SHEET!
+                                </span>
+                              )}
+                              {isLocked && !isComplete && (
+                                <span className="px-badge px-badge-dup" style={{ fontSize: '0.62rem' }}>
+                                  LOCKED
+                                </span>
+                              )}
+                              <span className="font-arcade" style={{ fontSize: '0.84rem', color: 'var(--gold)' }}>
+                                {filledCount} / {totalCats}
+                              </span>
+                            </div>
+                          </div>
                         </div>
+                      </div>
+
+                      {/* Exact Per-Category Realtime Status Tiles (Zero Word Spoilers!) */}
+                      <div className="cat-matrix-grid">
+                        {room.settings.categories.map((cat) => {
+                          const isFilled = (sheet?.entries?.[cat.id] || '').trim().length > 0;
+                          const isFirst = isFilled && firstByCategory[cat.id] === p.ownerId;
+                          const fillTs = recentTileFills[`${p.ownerId}:${cat.id}`];
+                          const isJustFilled = Boolean(fillTs && nowMs - fillTs < 1200);
+
+                          return (
+                            <div
+                              key={cat.id}
+                              className={`cat-tile ${isFilled ? 'filled' : ''} ${
+                                isFirst ? 'first-fill' : ''
+                              } ${isJustFilled ? 'just-filled' : ''}`}
+                              title={`${p.name} — ${cat.en}: ${
+                                isFirst ? 'First to fill!' : isFilled ? 'Filled' : 'Empty'
+                              }`}
+                            >
+                              <span className="cat-tile-icon">
+                                <PixelCategoryIcon icon={cat.icon} size={14} />
+                              </span>
+                              <span className="cat-tile-name">{cat.en}</span>
+                              {isFirst && <span className="cat-tile-first-pip">1ST</span>}
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   );

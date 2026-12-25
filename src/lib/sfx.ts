@@ -74,6 +74,10 @@ class RetroSfxEngine {
     this.tone(580, 0.055, 'square', 0.06, 0, 760);
   }
 
+  tabSwitch(): void {
+    this.tone(460, 0.05, 'triangle', 0.065, 0, 690);
+  }
+
   avatarHop(variant = 0): void {
     const base = 420 + (variant % 8) * 48;
     this.tone(base, 0.075, 'square', 0.065, 0, base * 1.48);
@@ -86,6 +90,54 @@ class RetroSfxEngine {
     } else {
       this.tone(480, 0.055, 'triangle', 0.055, 0, 310);
     }
+  }
+
+  /** Crisp 8-bit coin/tile lock when a player fills a category in realtime */
+  categoryFilled(categoryIndex: number, isFirstInRoom: boolean): void {
+    const scale = [523.25, 587.33, 659.25, 698.46, 783.99, 880, 987.77, 1046.5];
+    const base = scale[categoryIndex % scale.length];
+    if (isFirstInRoom) {
+      // Bright sparkling double-coin arpeggio for FIRST player to crack a category!
+      this.tone(base, 0.065, 'square', 0.075, 0);
+      this.tone(base * 1.25, 0.065, 'square', 0.075, 0.055);
+      this.tone(base * 1.5, 0.14, 'square', 0.085, 0.11);
+    } else {
+      // Snappy tile-lock blip
+      this.tone(base, 0.055, 'triangle', 0.08, 0, base * 1.25);
+      this.tone(base * 1.25, 0.075, 'square', 0.055, 0.045);
+    }
+  }
+
+  /** Subtle retro undo pip when a player clears a previously filled category */
+  categoryCleared(): void {
+    this.tone(420, 0.06, 'triangle', 0.045, 0, 280);
+  }
+
+  /** Rising 8-bit power-up arpeggio for hot typing streaks */
+  streakPowerup(): void {
+    const notes = [523.25, 659.25, 783.99, 1046.5, 1318.51];
+    notes.forEach((f, idx) => {
+      this.tone(f, 0.065, 'square', 0.065, idx * 0.042);
+    });
+  }
+
+  /** Joyful completion fanfare when a player fills every category on their sheet */
+  sheetComplete(): void {
+    this.tone(587.33, 0.075, 'square', 0.08, 0);
+    this.tone(739.99, 0.075, 'square', 0.08, 0.07);
+    this.tone(880, 0.075, 'square', 0.08, 0.14);
+    this.tone(1174.66, 0.24, 'square', 0.095, 0.21);
+  }
+
+  /** Punchy laser-ready alert the moment the 15-second STOP! buzzer arms */
+  stopArmed(): void {
+    this.tone(440, 0.07, 'sawtooth', 0.075, 0, 880);
+    this.tone(880, 0.12, 'square', 0.08, 0.08, 1174.66);
+  }
+
+  /** Subtle valid-letter confirmation coin blip on the player's phone */
+  fieldValid(): void {
+    this.tone(740, 0.05, 'triangle', 0.055, 0, 987.77);
   }
 
   join(): void {

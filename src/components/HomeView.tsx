@@ -39,6 +39,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onResumeHostedRoom,
   onWipeHostedRoom,
 }) => {
+  // Mobile segmented tab state (desktop > 900px always displays both cards side-by-side)
+  const [mobileTab, setMobileTab] = useState<'join' | 'host'>('join');
+
   // Host configuration state (English A-Z default; Bilingual & Persian letter decks 1 tap away)
   const [languageMode, setLanguageMode] = useState<LanguageMode>('english');
   const [totalRounds, setTotalRounds] = useState<number>(5);
@@ -57,6 +60,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [activeCheerIdx, setActiveCheerIdx] = useState<number | null>(0);
 
   const allPresetCategories = [...DEFAULT_CATEGORIES, ...BONUS_CATEGORIES];
+
+  useEffect(() => {
+    if (initialJoinCode.length === 4) {
+      setJoinCode(initialJoinCode.toUpperCase());
+      setMobileTab('join');
+    }
+  }, [initialJoinCode]);
 
   useEffect(() => {
     let idx = 0;
@@ -140,9 +150,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
     <main className="page-shell">
       {/* 8-Bit Animated Arcade Marquee Header */}
       <section className="hero-marquee">
-        <MarqueeBulbStrip count={18} mode="normal" />
+        <MarqueeBulbStrip count={16} mode="normal" />
         <div className="hero-marquee-body">
-          <div style={{ flex: '1 1 420px' }}>
+          <div style={{ flex: '1 1 320px', minWidth: 0 }}>
             <div className="hero-kicker">
               INSERT COIN • LIVING ROOM TV + PHONE CONTROLLERS
             </div>
@@ -154,10 +164,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </p>
 
             <div className="score-legend">
-              <span className="px-badge px-badge-sole">15 PTS • SOLE ANSWER</span>
+              <span className="px-badge px-badge-sole">15 PTS • SOLE</span>
               <span className="px-badge px-badge-unique">10 PTS • UNIQUE</span>
-              <span className="px-badge px-badge-dup">5 PTS • DUPLICATE</span>
-              <span className="px-badge px-badge-zero">0 PTS • BLANK / OUT</span>
+              <span className="px-badge px-badge-dup">5 PTS • MATCH</span>
+              <span className="px-badge px-badge-zero">0 PTS • OUT</span>
             </div>
           </div>
 
@@ -178,7 +188,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     {isHopping && <span className="sprite-speech-bubble">{actor.cheer}</span>}
                     <PixelAvatar
                       avatarId={actor.id}
-                      size={52}
+                      size={48}
                       animate={isHopping ? 'celebrate' : 'idle'}
                     />
                   </button>
@@ -186,7 +196,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               })}
             </div>
             <div className="stage-floor-bar" />
-            <div className="font-pixel" style={{ fontSize: '0.56rem', color: 'var(--gold)' }}>
+            <div className="font-pixel" style={{ fontSize: '0.54rem', color: 'var(--gold)' }}>
               TAP A HERO • READY TO PLAY!
             </div>
           </div>
@@ -195,42 +205,43 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
       {/* Active hosted rooms bar for quick resume or cleanup */}
       {hostedRooms.length > 0 && (
-        <section className="px-card-dark" style={{ padding: '1rem 1.25rem', marginBottom: '1.5rem' }}>
+        <section className="px-card-dark" style={{ padding: '0.95rem 1.1rem', marginBottom: '1.25rem' }}>
           <div
             style={{
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              gap: '0.75rem',
+              gap: '0.6rem',
               flexWrap: 'wrap',
-              marginBottom: '0.75rem',
+              marginBottom: '0.7rem',
             }}
           >
-            <div className="font-arcade" style={{ color: 'var(--gold)', fontSize: '0.9rem' }}>
+            <div className="font-arcade" style={{ color: 'var(--gold)', fontSize: '0.88rem' }}>
               YOUR ACTIVE TV ROOMS ({hostedRooms.length})
             </div>
-            <span style={{ fontSize: '0.82rem', color: '#9fb0cf' }}>
+            <span style={{ fontSize: '0.8rem', color: '#9fb0cf' }}>
               Wipe finished rooms anytime to keep storage clean.
             </span>
           </div>
-          <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap' }}>
             {hostedRooms.map((rm) => (
               <div
                 key={rm.roomCode}
                 style={{
                   background: '#0e162b',
                   border: '3px solid var(--ink)',
-                  padding: '0.65rem 0.85rem',
+                  padding: '0.6rem 0.8rem',
                   display: 'flex',
                   alignItems: 'center',
-                  gap: '0.75rem',
+                  gap: '0.65rem',
+                  flexWrap: 'wrap',
                 }}
               >
                 <div>
-                  <div className="font-pixel" style={{ fontSize: '0.9rem', color: 'var(--gold)' }}>
+                  <div className="font-pixel" style={{ fontSize: '0.88rem', color: 'var(--gold)' }}>
                     {rm.roomCode}
                   </div>
-                  <div style={{ fontSize: '0.76rem', color: '#cbd5e8' }}>
+                  <div style={{ fontSize: '0.74rem', color: '#cbd5e8' }}>
                     {rm.phase} • Round {rm.roundIndex + 1}/{rm.settings.totalRounds}
                   </div>
                 </div>
@@ -261,46 +272,86 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </section>
       )}
 
-      {/* Primary Two-Column Action Grid */}
+      {/* Mobile-Only Segmented Switcher (Join vs Host without long scrolling) */}
+      <div className="home-mobile-tabs" role="tablist" aria-label="Choose Join or Host">
+        <button
+          id="tab-mobile-join"
+          type="button"
+          role="tab"
+          aria-selected={mobileTab === 'join'}
+          className={`home-mobile-tab ${mobileTab === 'join' ? 'active-join' : ''}`}
+          onClick={() => {
+            sfx.tabSwitch();
+            setMobileTab('join');
+          }}
+        >
+          <PixelPhoneIcon size={20} />
+          <span>JOIN GAME</span>
+        </button>
+        <button
+          id="tab-mobile-host"
+          type="button"
+          role="tab"
+          aria-selected={mobileTab === 'host'}
+          className={`home-mobile-tab ${mobileTab === 'host' ? 'active-host' : ''}`}
+          onClick={() => {
+            sfx.tabSwitch();
+            setMobileTab('host');
+          }}
+        >
+          <PixelTvIcon size={20} />
+          <span>HOST ROOM</span>
+        </button>
+      </div>
+
+      {/* Primary Two-Column Action Grid (side-by-side on desktop, tabbed on mobile) */}
       <div className="home-grid">
         {/* JOIN ON PHONE CARD */}
         <section
-          className="px-card px-card-interactive"
+          className={`px-card px-card-interactive form-card-pad ${
+            mobileTab !== 'join' ? 'home-card-hidden-mobile' : ''
+          }`}
           style={{
-            padding: '1.5rem',
             order: isJoinFocused ? -1 : 1,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1.1rem', gap: '0.75rem' }}>
-            <div>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1rem', gap: '0.75rem' }}>
+            <div style={{ minWidth: 0 }}>
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
-                <PixelPhoneIcon size={22} />
+                <PixelPhoneIcon size={20} />
                 <span className="px-badge px-badge-unique">PHONE CONTROLLER</span>
               </div>
-              <h2 className="font-arcade" style={{ margin: '0.55rem 0 0.2rem', fontSize: '1.35rem' }}>
+              <h2 className="font-arcade" style={{ margin: '0.5rem 0 0.2rem', fontSize: '1.28rem' }}>
                 JOIN A GAME
               </h2>
-              <div className="font-body" style={{ color: 'var(--ink-muted)', fontSize: '0.92rem' }}>
-                Enter the 4-letter room code shown on the TV screen
+              <div className="font-body" style={{ color: 'var(--ink-muted)', fontSize: '0.88rem' }}>
+                Enter the 4-letter code shown on the TV
               </div>
             </div>
-            <div key={previewHopKey} className="stamp-pop">
-              <PixelAvatar avatarId={avatarId} size={62} animate="bounce" />
+            <div key={previewHopKey} className="stamp-pop" style={{ flexShrink: 0 }}>
+              <PixelAvatar avatarId={avatarId} size={58} animate="bounce" />
             </div>
           </div>
 
-          <form onSubmit={handleJoinSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '1.05rem' }}>
+          <form onSubmit={handleJoinSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
             <div>
-              <label
-                htmlFor="join-room-code"
-                className="font-arcade"
-                style={{ display: 'block', fontSize: '0.82rem', marginBottom: '0.4rem' }}
-              >
-                ROOM CODE
-              </label>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem' }}>
+                <label
+                  htmlFor="join-room-code"
+                  className="font-arcade"
+                  style={{ fontSize: '0.8rem' }}
+                >
+                  ROOM CODE
+                </label>
+                <span className="font-arcade" style={{ fontSize: '0.7rem', color: joinCode.length === 4 ? 'var(--emerald-dark)' : 'var(--ink-muted)' }}>
+                  {joinCode.length === 4 ? 'CODE READY!' : `${joinCode.length}/4 CHARS`}
+                </span>
+              </div>
               <input
                 id="join-room-code"
                 type="text"
+                inputMode="text"
+                autoCapitalize="characters"
                 maxLength={4}
                 required
                 placeholder="ABCD"
@@ -317,7 +368,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               <label
                 htmlFor="join-player-name"
                 className="font-arcade"
-                style={{ display: 'block', fontSize: '0.82rem', marginBottom: '0.4rem' }}
+                style={{ display: 'block', fontSize: '0.8rem', marginBottom: '0.4rem' }}
               >
                 YOUR NICKNAME
               </label>
@@ -335,7 +386,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
 
             <div>
-              <div className="font-arcade" style={{ fontSize: '0.82rem', marginBottom: '0.45rem' }}>
+              <div className="font-arcade" style={{ fontSize: '0.8rem', marginBottom: '0.45rem' }}>
                 PICK YOUR 8-BIT AVATAR
               </div>
               <div className="avatar-grid">
@@ -352,7 +403,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         setPreviewHopKey((k) => k + 1);
                       }}
                     >
-                      <PixelAvatar avatarId={av.id} size={42} animate={selected ? 'bounce' : 'none'} />
+                      <PixelAvatar avatarId={av.id} size={38} animate={selected ? 'bounce' : 'none'} />
                       <span>{av.label}</span>
                     </button>
                   );
@@ -365,7 +416,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               type="submit"
               className={`px-btn px-btn-emerald px-btn-lg ${joinCode.length === 4 ? 'px-btn-pulse' : ''}`}
               disabled={joinCode.length !== 4 || busyAction !== null}
-              style={{ width: '100%', marginTop: '0.3rem' }}
+              style={{ width: '100%', marginTop: '0.2rem' }}
             >
               {busyAction === 'join' ? 'CONNECTING TO ROOM...' : 'JOIN PARTY ROOM'}
             </button>
@@ -374,38 +425,40 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
         {/* HOST ON TV CARD */}
         <section
-          className="px-card px-card-interactive"
-          style={{ padding: '1.5rem', order: isJoinFocused ? 1 : -1 }}
+          className={`px-card px-card-interactive form-card-pad ${
+            mobileTab !== 'host' ? 'home-card-hidden-mobile' : ''
+          }`}
+          style={{ order: isJoinFocused ? 1 : -1 }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1.1rem', gap: '0.75rem' }}>
-            <div>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1rem', gap: '0.75rem' }}>
+            <div style={{ minWidth: 0 }}>
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
-                <PixelTvIcon size={22} />
+                <PixelTvIcon size={20} />
                 <span className="px-badge px-badge-sole">TV / LAPTOP HOST</span>
               </div>
-              <h2 className="font-arcade" style={{ margin: '0.55rem 0 0.2rem', fontSize: '1.35rem' }}>
+              <h2 className="font-arcade" style={{ margin: '0.5rem 0 0.2rem', fontSize: '1.28rem' }}>
                 HOST NEW SHOW
               </h2>
-              <div className="font-body" style={{ color: 'var(--ink-muted)', fontSize: '0.92rem' }}>
-                Pick your letter deck, round timer &amp; categories
+              <div className="font-body" style={{ color: 'var(--ink-muted)', fontSize: '0.88rem' }}>
+                Pick letter deck, timer &amp; categories
               </div>
             </div>
-            <div className="bob-8bit">
-              <PixelTrophyIcon size={46} />
+            <div className="bob-8bit" style={{ flexShrink: 0 }}>
+              <PixelTrophyIcon size={44} />
             </div>
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '1.05rem' }}>
             {/* Letter Deck Mode */}
             <div>
-              <div className="font-arcade" style={{ fontSize: '0.82rem', marginBottom: '0.45rem' }}>
+              <div className="font-arcade" style={{ fontSize: '0.8rem', marginBottom: '0.45rem' }}>
                 LETTER DECK
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.5rem' }}>
+              <div className="letter-deck-grid">
                 {(
                   [
-                    { id: 'english', title: 'ENGLISH', sub: 'A – Z Letters' },
-                    { id: 'mixed', title: 'BILINGUAL', sub: 'A–Z + Persian' },
+                    { id: 'english', title: 'ENGLISH', sub: 'A – Z' },
+                    { id: 'mixed', title: 'BILINGUAL', sub: 'A–Z + FA' },
                     { id: 'farsi', title: 'PERSIAN', sub: 'Alef – Ye' },
                   ] as const
                 ).map((opt) => (
@@ -413,14 +466,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     key={opt.id}
                     type="button"
                     className={`px-btn px-btn-sm ${languageMode === opt.id ? 'px-btn-cobalt' : ''}`}
-                    style={{ flexDirection: 'column', padding: '0.62rem 0.4rem', gap: '0.2rem' }}
+                    style={{ flexDirection: 'column', padding: '0.58rem 0.35rem', gap: '0.18rem' }}
                     onClick={() => {
                       sfx.click();
                       setLanguageMode(opt.id);
                     }}
                   >
                     <span>{opt.title}</span>
-                    <span className="font-body" style={{ fontSize: '0.72rem', fontWeight: 700, opacity: 0.9 }}>
+                    <span className="font-body" style={{ fontSize: '0.7rem', fontWeight: 700, opacity: 0.9 }}>
                       {opt.sub}
                     </span>
                   </button>
@@ -429,7 +482,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
 
             {/* Rounds & Timer */}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.85rem' }}>
+            <div className="rounds-timer-grid">
               <div>
                 <div className="font-arcade" style={{ fontSize: '0.78rem', marginBottom: '0.4rem' }}>
                   ROUNDS
@@ -482,18 +535,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 gap: '0.75rem',
-                padding: '0.7rem 0.85rem',
+                padding: '0.68rem 0.82rem',
                 background: 'var(--paper-warm)',
                 border: '3px solid var(--ink)',
                 cursor: 'pointer',
               }}
             >
               <div>
-                <div className="font-arcade" style={{ fontSize: '0.8rem' }}>
+                <div className="font-arcade" style={{ fontSize: '0.78rem' }}>
                   GIANT &ldquo;STOP!&rdquo; BUZZER
                 </div>
-                <div style={{ fontSize: '0.82rem', color: 'var(--ink-muted)' }}>
-                  Unlocks after 15 seconds for any player — triggers a 5-second warning for everyone else
+                <div style={{ fontSize: '0.8rem', color: 'var(--ink-muted)', marginTop: '0.15rem' }}>
+                  Unlocks after 15s for any player — starts a 5s final countdown
                 </div>
               </div>
               <input
@@ -503,7 +556,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   sfx.click();
                   setAllowStopButton(e.target.checked);
                 }}
-                style={{ width: 22, height: 22, accentColor: '#e63946', cursor: 'pointer' }}
+                style={{ width: 22, height: 22, accentColor: '#e63946', cursor: 'pointer', flexShrink: 0 }}
               />
             </label>
 
@@ -517,7 +570,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   marginBottom: '0.5rem',
                 }}
               >
-                <span className="font-arcade" style={{ fontSize: '0.82rem' }}>
+                <span className="font-arcade" style={{ fontSize: '0.8rem' }}>
                   CATEGORIES ({selectedCategories.length}/12)
                 </span>
                 <button
@@ -528,7 +581,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     color: 'var(--cobalt)',
                     fontWeight: 800,
                     cursor: 'pointer',
-                    fontSize: '0.8rem',
+                    fontSize: '0.78rem',
                     textDecoration: 'underline',
                   }}
                   onClick={() => {
@@ -549,7 +602,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       className={`px-chip ${isOn ? 'active' : ''}`}
                       onClick={() => toggleCategory(cat)}
                     >
-                      <PixelCategoryIcon icon={cat.icon} size={16} />
+                      <PixelCategoryIcon icon={cat.icon} size={15} />
                       <span>{cat.en}</span>
                     </button>
                   );
@@ -564,32 +617,30 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       onClick={() => toggleCategory(cat)}
                       title="Click to remove custom category"
                     >
-                      <PixelCategoryIcon icon={cat.icon} size={16} />
+                      <PixelCategoryIcon icon={cat.icon} size={15} />
                       <span>{cat.en}</span>
                       <span>×</span>
                     </button>
                   ))}
               </div>
 
-              {/* Add custom category inline (English UI) */}
-              <form
-                onSubmit={addCustomCategory}
-                style={{ display: 'flex', gap: '0.45rem', marginTop: '0.65rem', flexWrap: 'wrap' }}
-              >
+              {/* Add custom category inline */}
+              <form onSubmit={addCustomCategory} className="custom-cat-form">
                 <input
                   type="text"
                   maxLength={24}
                   dir="auto"
-                  placeholder="Add custom category (e.g. Superhero, Brand)"
+                  placeholder="Custom category (e.g. Superhero)"
                   value={customCategory}
                   onChange={(e) => setCustomCategory(e.target.value)}
                   className="px-input"
-                  style={{ flex: '1 1 200px', padding: '0.48rem 0.68rem', fontSize: '0.9rem' }}
+                  style={{ flex: '1 1 auto', minWidth: 0, padding: '0.5rem 0.68rem', fontSize: '0.9rem' }}
                 />
                 <button
                   type="submit"
                   className="px-btn px-btn-sm"
                   disabled={!customCategory.trim() || selectedCategories.length >= 12}
+                  style={{ flexShrink: 0 }}
                 >
                   + ADD
                 </button>
