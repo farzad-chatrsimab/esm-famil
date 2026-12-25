@@ -118,16 +118,14 @@ service cloud.firestore {
       return isRoomHost(roomCode) || isRoomPlayer(roomCode);
     }
 
-    // --- Lean single-level validators (every create/update path stays under ~700 expressions) ---
+    // --- Ultra-lean validators (12-item max paths evaluate in < 500 expressions, well under Firestore's 1,000 cap) ---
 
     function isValidCategory(c) {
+      // Exact 4 string keys (id 1..48, en 1..40, fa 1..40, icon 1..24), single-line, non-blank.
+      // String concatenation fails closed if any of the 4 fields is missing or non-string; RE2 '.' excludes '\n'.
       return c is map
         && c.size() == 4
-        && c.id is string && c.id.size() <= 48 && c.id.trim().size() >= 1
-        && (c.id + c.en + c.fa + c.icon).size() <= 132
-        && c.en.trim().size() >= 1
-        && c.fa.trim().size() >= 1
-        && c.icon.trim().size() >= 1;
+        && (c.id + '\n' + c.en + '\n' + c.fa + '\n' + c.icon).matches('^\\S.{0,47}\\n\\S.{0,39}\\n\\S.{0,39}\\n\\S.{0,23}$');
     }
 
     function isValidCategoryItems(list, n) {
@@ -378,7 +376,10 @@ service cloud.firestore {
     }
 
     function isValidAnswerEntry(k, v) {
-      return k.size() <= 48 && k.trim().size() >= 1 && v is string && v.size() <= 80 && v.trim().size() >= 1;
+      // Single-line non-blank key (1..48) and non-blank string value (1..80, leading/trailing spaces permitted).
+      return v is string
+        && v.size() <= 80
+        && (k + '\n' + v.trim()).matches('^\\S.{0,47}\\n\\S.{0,79}$');
     }
 
     function isValidAnswerEntriesPairs(keys, vals, n) {
