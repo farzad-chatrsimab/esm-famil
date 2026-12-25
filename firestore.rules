@@ -1,0 +1,617 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection rooms/{roomCode} (ID: 4-char [A-Z2-9]{4}):
+//     roomCode (string == roomCode, immutable), hostUid (string 1..128, immutable),
+//     hostName (non-blank string 1..40), phase (enum: LOBBY|SPINNING|PLAYING|STOP_COUNTDOWN|REVIEW|SCOREBOARD|PODIUM),
+//     settings (immutable after create; languageMode, categories[2..12] of {id(1..48),en,fa,icon}, totalRounds[1..15], roundDurationSec[15..300], allowStopButton),
+//     roundIndex (int 0..50), usedLetters (list <= 20 of string 1..24),
+//     currentLetter (null | {id,display,prefixes[1..8],farsi?,latin?,hintFa?,hintEn?}),
+//     roundStartedAt (int >= 0), roundServerStartedAt (null | server timestamp set on entering PLAYING),
+//     roundEndsAt (int >= 0; >= roundStartedAt in PLAYING/STOP_COUNTDOWN),
+//     stoppedByUid (string <= 128), stoppedByName (string <= 40),
+//     review (map: categoryIndex < categories.size(), overrides[catId -> {uid: 'valid'|'invalid'} <= 12, aggregate keys <= 1536], duplicateLinks[catId -> ['uidA|uidB'] <= 12], activeChallengeId 1..450 | null, challengeEndsAt >= 0, lastVerdict | null),
+//     scores (map <= 12 of uid -> int 0..100000, aggregate keys <= 1536), roundScores (map <= 12 of uid -> int 0..100000, aggregate keys <= 1536),
+//     createdAt (int > 0, immutable), updatedAt (int >= createdAt, monotonic on update).
+// - Subcollection rooms/{roomCode}/players/{playerUid} (ID: player Firebase UID):
+//     ownerId (string == playerUid, immutable), roomCode (string == roomCode, immutable),
+//     name (non-blank string 1..24), avatarId (string 1..24), ready (bool),
+//     stopPressedRound (int -1..50), stopPressedRoundStartedAt (null | timestamp matching current roundServerStartedAt),
+//     joinedAt (int > 0, immutable).
+// - Subcollection rooms/{roomCode}/answers/{answerId} (ID: "{roundIndex}_{ownerId}"):
+//     ownerId (string 1..128, immutable), roomCode (string == roomCode, immutable),
+//     roundIndex (int 0..50, immutable), entries (map <= categories.size() of non-blank key 1..48 -> non-blank string 1..80),
+//     submitted (bool), updatedAt (int > 0, monotonic on update).
+// - Subcollection rooms/{roomCode}/challenges/{challengeId} (deterministic ID <= 450 chars):
+//     ownerId (string 1..128, immutable), raisedByName (string 1..40 matching caller name, immutable),
+//     roomCode (string == roomCode, immutable), roundIndex (int 0..50, immutable),
+//     categoryId (string 1..48 matching active review category, immutable),
+//     targetUid (string 1..128 existing player, immutable),
+//     targetWord (string 1..80 matching target player's trimmed answer, immutable),
+//     kind (enum: objection|same_word, immutable), linkWithUid ('' for objection, target!=uid for same_word, immutable),
+//     status (enum: open|resolved), createdAt (int > 0, immutable).
+// - Subcollection rooms/{roomCode}/votes/{voteId} (ID: "{challengeId}_{ownerId}", <= 580 chars):
+//     ownerId (string 1..128, immutable), roomCode (string == roomCode, immutable),
+//     challengeId (string 1..450 matching room.review.activeChallengeId, immutable),
+//     decision (enum: accept|reject), createdAt (int > 0, immutable).
+//
+// Access Matrix:
+// - rooms/{roomCode}:
+//     get: any authenticated user (including anonymous guest Auth; join-by-4-char-code; zero PII);
+//     list: room host only (resource.data.hostUid == request.auth.uid);
+//     create: authenticated host with clean LOBBY initial state and validated settings;
+//     update: room host only (roomCode/hostUid/createdAt/settings immutable, monotonic updatedAt, server-timestamped roundServerStartedAt on PLAYING entry, inductively validated review/scores/letters);
+//     delete: room host only (resource != null).
+// - rooms/{roomCode}/players/{playerUid}:
+//     get: room host, joined room player, or authenticated self checking own seat;
+//     list: room host or joined room player;
+//     create: authenticated self during LOBBY only (parent room exists, stopPressedRound == -1, stopPressedRoundStartedAt == null);
+//     update: authenticated self (ownerId/roomCode/joinedAt immutable; STOP allowed during PLAYING once >= 15s have elapsed since roundServerStartedAt regardless of word count, bound to stopPressedRoundStartedAt == roundServerStartedAt; reset to (-1, null) allowed outside active rounds);
+//     delete: room host (kick/wipe) or authenticated self (resource != null).
+// - rooms/{roomCode}/answers/{answerId}:
+//     get: room host; joined player for own doc (including null check on current round doc) or any doc during REVIEW/SCOREBOARD/PODIUM;
+//     list: room host; joined player for own docs or any doc during REVIEW/SCOREBOARD/PODIUM;
+//     create/update: joined player for own deterministic doc during PLAYING/STOP_COUNTDOWN for current roundIndex (entries.size() <= categories.size(), monotonic updatedAt);
+//     delete: room host only.
+// - rooms/{roomCode}/challenges/{challengeId}:
+//     get/list: room host or joined room player;
+//     create: room host or joined player during REVIEW when no challenge is active, using deterministic per-player challengeId, matching active category, caller name, existing player(s), and exact trimmed answer text;
+//     update: room host only, transitioning open -> resolved (all other fields immutable);
+//     delete: room host only.
+// - rooms/{roomCode}/votes/{voteId}:
+//     get/list: room host or joined room player;
+//     create: seated room player once per active open challenge in current round (deterministic voteId; targetUid blocked on own objection);
+//     update: denied;
+//     delete: room host only.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.matches("^[A-Z2-9]{4}$");
+    }
+
+    function isNonEmptyStr(s, maxLen) {
+      return s is string && s.size() <= maxLen && s.trim().size() >= 1;
+    }
+
+    function roomPath(roomCode) {
+      return /databases/$(database)/documents/rooms/$(roomCode);
+    }
+
+    function roomExists(roomCode) {
+      return exists(roomPath(roomCode));
+    }
+
+    function getRoomData(roomCode) {
+      return get(roomPath(roomCode)).data;
+    }
+
+    function playerPath(roomCode, uid) {
+      return /databases/$(database)/documents/rooms/$(roomCode)/players/$(uid);
+    }
+
+    function answerPath(roomCode, roundIdx, uid) {
+      return /databases/$(database)/documents/rooms/$(roomCode)/answers/$(string(roundIdx) + '_' + uid);
+    }
+
+    function challengePath(roomCode, challengeId) {
+      return /databases/$(database)/documents/rooms/$(roomCode)/challenges/$(challengeId);
+    }
+
+    function isRoomHost(roomCode) {
+      return isAuthenticated() && roomExists(roomCode) && getRoomData(roomCode).hostUid == request.auth.uid;
+    }
+
+    function isRoomPlayer(roomCode) {
+      return isAuthenticated() && exists(playerPath(roomCode, request.auth.uid));
+    }
+
+    function isRoomMember(roomCode) {
+      return isRoomHost(roomCode) || isRoomPlayer(roomCode);
+    }
+
+    // --- Lean single-level validators (every create/update path stays under ~700 expressions) ---
+
+    function isValidCategory(c) {
+      return c is map
+        && c.size() == 4
+        && c.id is string && c.id.size() <= 48 && c.id.trim().size() >= 1
+        && (c.id + c.en + c.fa + c.icon).size() <= 132
+        && c.en.trim().size() >= 1
+        && c.fa.trim().size() >= 1
+        && c.icon.trim().size() >= 1;
+    }
+
+    function isValidCategoryItems(list, n) {
+      return isValidCategory(list[0])
+        && isValidCategory(list[1])
+        && (n < 3 || isValidCategory(list[2]))
+        && (n < 4 || isValidCategory(list[3]))
+        && (n < 5 || isValidCategory(list[4]))
+        && (n < 6 || isValidCategory(list[5]))
+        && (n < 7 || isValidCategory(list[6]))
+        && (n < 8 || isValidCategory(list[7]))
+        && (n < 9 || isValidCategory(list[8]))
+        && (n < 10 || isValidCategory(list[9]))
+        && (n < 11 || isValidCategory(list[10]))
+        && (n < 12 || isValidCategory(list[11]));
+    }
+
+    function isValidCategoriesList(list) {
+      return list is list && list.size() >= 2 && list.size() <= 12 && isValidCategoryItems(list, list.size());
+    }
+
+    function isValidLetter(l) {
+      return l is map
+        && l.keys().hasAll(['id', 'display', 'prefixes'])
+        && l.keys().hasOnly(['id', 'display', 'farsi', 'latin', 'prefixes', 'hintFa', 'hintEn'])
+        && isNonEmptyStr(l.id, 24)
+        && isNonEmptyStr(l.display, 24)
+        && (!('farsi' in l) || (l.farsi is string && l.farsi.size() <= 24))
+        && (!('latin' in l) || (l.latin is string && l.latin.size() <= 24))
+        && (!('hintFa' in l) || (l.hintFa is string && l.hintFa.size() <= 60))
+        && (!('hintEn' in l) || (l.hintEn is string && l.hintEn.size() <= 60))
+        && l.prefixes is list
+        && l.prefixes.size() >= 1
+        && l.prefixes.size() <= 8
+        && !('' in l.prefixes)
+        && l.prefixes.join('').size() <= 64;
+    }
+
+    function isValidUsedLettersUpdate(nextList, prevList) {
+      return nextList == prevList
+        || (nextList is list && nextList.size() == 0)
+        || (nextList is list && nextList.size() == 1 && isNonEmptyStr(nextList[0], 24))
+        || (nextList is list
+          && nextList.size() == prevList.size() + 1
+          && nextList.size() <= 20
+          && nextList[0:prevList.size()] == prevList
+          && isNonEmptyStr(nextList[nextList.size() - 1], 24));
+    }
+
+    function isValidVerdict(v) {
+      return v is map
+        && v.size() == 5
+        && isNonEmptyStr(v.word, 80)
+        && isNonEmptyStr(v.playerName, 40)
+        && v.accepted is bool
+        && v.kind in ['objection', 'same_word']
+        && v.timestamp is int && v.timestamp > 0;
+    }
+
+    function isValidScoreVal(v) {
+      return v is int && v >= 0 && v <= 100000;
+    }
+
+    function isValidScoreVals(vals, n) {
+      return isValidScoreVal(vals[0])
+        && (n < 2 || isValidScoreVal(vals[1]))
+        && (n < 3 || isValidScoreVal(vals[2]))
+        && (n < 4 || isValidScoreVal(vals[3]))
+        && (n < 5 || isValidScoreVal(vals[4]))
+        && (n < 6 || isValidScoreVal(vals[5]))
+        && (n < 7 || isValidScoreVal(vals[6]))
+        && (n < 8 || isValidScoreVal(vals[7]))
+        && (n < 9 || isValidScoreVal(vals[8]))
+        && (n < 10 || isValidScoreVal(vals[9]))
+        && (n < 11 || isValidScoreVal(vals[10]))
+        && (n < 12 || isValidScoreVal(vals[11]));
+    }
+
+    function isValidScoreMap(m) {
+      return m is map
+        && (m.size() == 0
+          || (m.size() <= 12
+            && !('' in m.keys())
+            && m.keys().join('').size() <= 1536
+            && isValidScoreVals(m.values(), m.size())));
+    }
+
+    // --- Inductive single-bucket validators for review.overrides & review.duplicateLinks ---
+
+    function isValidOverrideVal(v) {
+      return v in ['valid', 'invalid'];
+    }
+
+    function isValidOverrideVals(vals, n) {
+      return isValidOverrideVal(vals[0])
+        && (n < 2 || isValidOverrideVal(vals[1]))
+        && (n < 3 || isValidOverrideVal(vals[2]))
+        && (n < 4 || isValidOverrideVal(vals[3]))
+        && (n < 5 || isValidOverrideVal(vals[4]))
+        && (n < 6 || isValidOverrideVal(vals[5]))
+        && (n < 7 || isValidOverrideVal(vals[6]))
+        && (n < 8 || isValidOverrideVal(vals[7]))
+        && (n < 9 || isValidOverrideVal(vals[8]))
+        && (n < 10 || isValidOverrideVal(vals[9]))
+        && (n < 11 || isValidOverrideVal(vals[10]))
+        && (n < 12 || isValidOverrideVal(vals[11]));
+    }
+
+    function isValidOverrideBucket(bucket) {
+      return bucket is map
+        && (bucket.size() == 0
+          || (bucket.size() <= 12
+            && !('' in bucket.keys())
+            && bucket.keys().join('').size() <= 1536
+            && isValidOverrideVals(bucket.values(), bucket.size())));
+    }
+
+    function isValidDupLink(s) {
+      return s is string && s.size() >= 3 && s.size() <= 257 && s.matches("^[^|\\s]+[|][^|\\s]+$");
+    }
+
+    function isValidDupLinkItems(list, n) {
+      return isValidDupLink(list[0])
+        && (n < 2 || isValidDupLink(list[1]))
+        && (n < 3 || isValidDupLink(list[2]))
+        && (n < 4 || isValidDupLink(list[3]))
+        && (n < 5 || isValidDupLink(list[4]))
+        && (n < 6 || isValidDupLink(list[5]))
+        && (n < 7 || isValidDupLink(list[6]))
+        && (n < 8 || isValidDupLink(list[7]))
+        && (n < 9 || isValidDupLink(list[8]))
+        && (n < 10 || isValidDupLink(list[9]))
+        && (n < 11 || isValidDupLink(list[10]))
+        && (n < 12 || isValidDupLink(list[11]));
+    }
+
+    function isValidDupLinkBucket(list) {
+      return list is list && (list.size() == 0 || (list.size() <= 12 && isValidDupLinkItems(list, list.size())));
+    }
+
+    function isValidSettings(s) {
+      return s is map
+        && s.size() == 5
+        && s.languageMode in ['mixed', 'farsi', 'english']
+        && s.totalRounds is int && s.totalRounds >= 1 && s.totalRounds <= 15
+        && s.roundDurationSec is int && s.roundDurationSec >= 15 && s.roundDurationSec <= 300
+        && s.allowStopButton is bool
+        && isValidCategoriesList(s.categories);
+    }
+
+    function isValidReviewMapsUpdate(nextRev, prevRev, activeCatId) {
+      return (nextRev.overrides == prevRev.overrides
+          || nextRev.overrides == {}
+          || (nextRev.overrides is map
+            && nextRev.overrides.size() <= 12
+            && nextRev.overrides.diff(prevRev.overrides).affectedKeys().hasOnly([activeCatId])
+            && (!(activeCatId in nextRev.overrides) || isValidOverrideBucket(nextRev.overrides[activeCatId]))))
+        && (nextRev.duplicateLinks == prevRev.duplicateLinks
+          || nextRev.duplicateLinks == {}
+          || (nextRev.duplicateLinks is map
+            && nextRev.duplicateLinks.size() <= 12
+            && nextRev.duplicateLinks.diff(prevRev.duplicateLinks).affectedKeys().hasOnly([activeCatId])
+            && (!(activeCatId in nextRev.duplicateLinks) || isValidDupLinkBucket(nextRev.duplicateLinks[activeCatId]))));
+    }
+
+    function isValidReviewUpdate(nextRev, prevRev, cats) {
+      return nextRev is map
+        && nextRev.size() == 6
+        && nextRev.categoryIndex is int
+        && nextRev.categoryIndex >= 0
+        && nextRev.categoryIndex < cats.size()
+        && (nextRev.activeChallengeId == null || isNonEmptyStr(nextRev.activeChallengeId, 450))
+        && nextRev.challengeEndsAt is int && nextRev.challengeEndsAt >= 0
+        && (nextRev.lastVerdict == null || nextRev.lastVerdict == prevRev.lastVerdict || isValidVerdict(nextRev.lastVerdict))
+        && isValidReviewMapsUpdate(nextRev, prevRev, cats[nextRev.categoryIndex].id);
+    }
+
+    function isValidRoomCreate(data, roomCode) {
+      // Exact 18 keys validated by size() == 18 plus referencing all 18 distinct fields below.
+      return data.size() == 18
+        && isValidRoomCode(roomCode)
+        && data.roomCode == roomCode
+        && data.hostUid == request.auth.uid
+        && isNonEmptyStr(data.hostName, 40)
+        && data.phase == 'LOBBY'
+        && data.roundIndex == 0
+        && data.usedLetters == []
+        && data.currentLetter == null
+        && data.roundStartedAt == 0
+        && data.roundServerStartedAt == null
+        && data.roundEndsAt == 0
+        && data.stoppedByUid == ''
+        && data.stoppedByName == ''
+        && data.scores == {}
+        && data.roundScores == {}
+        && data.createdAt is int && data.createdAt > 0
+        && data.updatedAt is int && data.updatedAt >= data.createdAt
+        && data.review == {
+          'categoryIndex': 0,
+          'overrides': {},
+          'duplicateLinks': {},
+          'activeChallengeId': null,
+          'challengeEndsAt': 0,
+          'lastVerdict': null
+        }
+        && isValidSettings(data.settings);
+    }
+
+    function isValidRoomServerStart(data, prev) {
+      return (data.phase == 'PLAYING' && prev.phase != 'PLAYING' && data.roundServerStartedAt == request.time)
+        || (data.phase == 'PLAYING' && prev.phase == 'PLAYING' && data.roundServerStartedAt == prev.get('roundServerStartedAt', null))
+        || (data.phase != 'PLAYING' && (data.roundServerStartedAt == prev.get('roundServerStartedAt', null) || data.roundServerStartedAt == null));
+    }
+
+    function isValidRoomUpdate(data, prev) {
+      // roomCode, hostUid, createdAt, settings are locked by areImmutableFieldsUnchanged in allow update.
+      return data.size() == 18
+        && (data.hostName == prev.hostName || isNonEmptyStr(data.hostName, 40))
+        && (data.phase == prev.phase
+          || data.phase in ['LOBBY', 'SPINNING', 'PLAYING', 'STOP_COUNTDOWN', 'REVIEW', 'SCOREBOARD', 'PODIUM'])
+        && (data.roundIndex == prev.roundIndex || (data.roundIndex is int && data.roundIndex >= 0 && data.roundIndex <= 50))
+        && (data.roundStartedAt == prev.roundStartedAt || (data.roundStartedAt is int && data.roundStartedAt >= 0))
+        && isValidRoomServerStart(data, prev)
+        && (data.roundEndsAt == prev.roundEndsAt || (data.roundEndsAt is int && data.roundEndsAt >= 0))
+        && (!(data.phase in ['PLAYING', 'STOP_COUNTDOWN']) || data.roundEndsAt >= data.roundStartedAt)
+        && (data.stoppedByUid == prev.stoppedByUid || (data.stoppedByUid is string && data.stoppedByUid.size() <= 128))
+        && (data.stoppedByName == prev.stoppedByName || (data.stoppedByName is string && data.stoppedByName.size() <= 40))
+        && data.updatedAt is int && data.updatedAt >= prev.updatedAt
+        && isValidUsedLettersUpdate(data.usedLetters, prev.usedLetters)
+        && (data.currentLetter == prev.currentLetter || data.currentLetter == null || isValidLetter(data.currentLetter))
+        && (data.scores == prev.scores || isValidScoreMap(data.scores))
+        && (data.roundScores == prev.roundScores || isValidScoreMap(data.roundScores))
+        && (data.review == prev.review || isValidReviewUpdate(data.review, prev.review, data.settings.categories));
+    }
+
+    // --- Player, AnswerSheet, Challenge, and Vote validators ---
+
+    function isValidPlayer(data, roomCode, playerUid) {
+      return data.size() == 8
+        && data.ownerId is string && data.ownerId == playerUid && data.ownerId.size() <= 128
+        && data.roomCode == roomCode
+        && isNonEmptyStr(data.name, 24)
+        && isNonEmptyStr(data.avatarId, 24)
+        && data.ready is bool
+        && data.stopPressedRound is int && data.stopPressedRound >= -1 && data.stopPressedRound <= 50
+        && (data.stopPressedRoundStartedAt == null || data.stopPressedRoundStartedAt is timestamp)
+        && data.joinedAt is int && data.joinedAt > 0;
+    }
+
+    function isValidAnswerEntry(k, v) {
+      return k.size() <= 48 && k.trim().size() >= 1 && v is string && v.size() <= 80 && v.trim().size() >= 1;
+    }
+
+    function isValidAnswerEntriesPairs(keys, vals, n) {
+      return isValidAnswerEntry(keys[0], vals[0])
+        && (n < 2 || isValidAnswerEntry(keys[1], vals[1]))
+        && (n < 3 || isValidAnswerEntry(keys[2], vals[2]))
+        && (n < 4 || isValidAnswerEntry(keys[3], vals[3]))
+        && (n < 5 || isValidAnswerEntry(keys[4], vals[4]))
+        && (n < 6 || isValidAnswerEntry(keys[5], vals[5]))
+        && (n < 7 || isValidAnswerEntry(keys[6], vals[6]))
+        && (n < 8 || isValidAnswerEntry(keys[7], vals[7]))
+        && (n < 9 || isValidAnswerEntry(keys[8], vals[8]))
+        && (n < 10 || isValidAnswerEntry(keys[9], vals[9]))
+        && (n < 11 || isValidAnswerEntry(keys[10], vals[10]))
+        && (n < 12 || isValidAnswerEntry(keys[11], vals[11]));
+    }
+
+    function isValidAnswerEntries(entries, maxEntries) {
+      return entries is map
+        && (entries.size() == 0
+          || (entries.size() <= maxEntries
+            && entries.size() <= 12
+            && !('' in entries.keys())
+            && isValidAnswerEntriesPairs(entries.keys(), entries.values(), entries.size())));
+    }
+
+    function isValidAnswerSheet(data, roomCode, answerId, maxEntries) {
+      return data.size() == 6
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.roomCode == roomCode
+        && data.roundIndex is int && data.roundIndex >= 0 && data.roundIndex <= 50
+        && answerId == string(data.roundIndex) + '_' + data.ownerId
+        && isValidAnswerEntries(data.entries, maxEntries)
+        && data.submitted is bool
+        && data.updatedAt is int && data.updatedAt > 0;
+    }
+
+    function isValidChallenge(data, roomCode, challengeId) {
+      return challengeId.size() >= 1
+        && challengeId.size() <= 450
+        && data.size() == 11
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && isNonEmptyStr(data.raisedByName, 40)
+        && data.roomCode == roomCode
+        && data.roundIndex is int && data.roundIndex >= 0 && data.roundIndex <= 50
+        && isNonEmptyStr(data.categoryId, 48)
+        && data.targetUid is string && data.targetUid.size() >= 1 && data.targetUid.size() <= 128
+        && isNonEmptyStr(data.targetWord, 80)
+        && data.kind in ['objection', 'same_word']
+        && data.linkWithUid is string && data.linkWithUid.size() <= 128
+        && ((data.kind == 'objection'
+            && data.linkWithUid == ''
+            && challengeId == string(data.roundIndex) + '_' + data.categoryId + '_obj_' + data.targetUid + '_' + data.ownerId)
+          || (data.kind == 'same_word'
+            && data.linkWithUid.size() >= 1
+            && data.linkWithUid != data.targetUid
+            && challengeId == string(data.roundIndex) + '_' + data.categoryId + '_lnk_' + data.targetUid + '_' + data.linkWithUid + '_' + data.ownerId))
+        && data.status in ['open', 'resolved']
+        && data.createdAt is int && data.createdAt > 0;
+    }
+
+    function isValidVote(data, roomCode, voteId) {
+      return voteId.size() >= 1
+        && voteId.size() <= 580
+        && data.size() == 5
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.roomCode == roomCode
+        && isNonEmptyStr(data.challengeId, 450)
+        && voteId == data.challengeId + '_' + data.ownerId
+        && data.decision in ['accept', 'reject']
+        && data.createdAt is int && data.createdAt > 0;
+    }
+
+    function isCallerNameMatched(roomCode, raisedByName) {
+      return (isRoomPlayer(roomCode) && get(playerPath(roomCode, request.auth.uid)).data.name == raisedByName)
+        || (isRoomHost(roomCode) && getRoomData(roomCode).hostName == raisedByName);
+    }
+
+    function isTargetWordVerified(roomCode, roundIdx, targetUid, categoryId, targetWord) {
+      return exists(playerPath(roomCode, targetUid))
+        && exists(answerPath(roomCode, roundIdx, targetUid))
+        && categoryId in get(answerPath(roomCode, roundIdx, targetUid)).data.entries
+        && targetWord == get(answerPath(roomCode, roundIdx, targetUid)).data.entries[categoryId].trim();
+    }
+
+    function isLinkTargetVerified(roomCode, roundIdx, kind, linkWithUid, categoryId) {
+      return kind != 'same_word'
+        || (exists(playerPath(roomCode, linkWithUid))
+          && exists(answerPath(roomCode, roundIdx, linkWithUid))
+          && categoryId in get(answerPath(roomCode, roundIdx, linkWithUid)).data.entries);
+    }
+
+    match /rooms/{roomCode} {
+      allow get: if isAuthenticated() && isValidRoomCode(roomCode);
+      allow list: if isAuthenticated() && resource.data.hostUid == request.auth.uid;
+      allow create: if isAuthenticated() && isValidRoomCreate(request.resource.data, roomCode);
+      allow update: if isAuthenticated()
+        && resource.data.hostUid == request.auth.uid
+        && areImmutableFieldsUnchanged(['roomCode', 'hostUid', 'createdAt', 'settings'])
+        && isValidRoomUpdate(request.resource.data, resource.data);
+      allow delete: if isAuthenticated()
+        && resource != null
+        && resource.data.hostUid == request.auth.uid;
+
+      match /players/{playerUid} {
+        allow get: if isRoomMember(roomCode)
+          || (isAuthenticated() && roomExists(roomCode) && playerUid == request.auth.uid);
+        allow list: if isRoomMember(roomCode);
+        allow create: if isAuthenticated()
+          && playerUid == request.auth.uid
+          && roomExists(roomCode)
+          && getRoomData(roomCode).phase == 'LOBBY'
+          && isValidPlayer(request.resource.data, roomCode, playerUid)
+          && request.resource.data.ownerId == request.auth.uid
+          && request.resource.data.stopPressedRound == -1
+          && request.resource.data.stopPressedRoundStartedAt == null;
+        allow update: if isAuthenticated()
+          && playerUid == request.auth.uid
+          && resource.data.ownerId == request.auth.uid
+          && roomExists(roomCode)
+          && areImmutableFieldsUnchanged(['ownerId', 'roomCode', 'joinedAt'])
+          && isValidPlayer(request.resource.data, roomCode, playerUid)
+          && ((request.resource.data.stopPressedRound == resource.data.stopPressedRound
+              && request.resource.data.stopPressedRoundStartedAt == resource.data.get('stopPressedRoundStartedAt', null))
+            || (request.resource.data.stopPressedRound == -1
+              && request.resource.data.stopPressedRoundStartedAt == null
+              && getRoomData(roomCode).phase in ['LOBBY', 'SPINNING', 'REVIEW', 'SCOREBOARD', 'PODIUM'])
+            || (getRoomData(roomCode).phase == 'PLAYING'
+              && getRoomData(roomCode).settings.allowStopButton == true
+              && getRoomData(roomCode).get('roundServerStartedAt', null) is timestamp
+              && request.time >= getRoomData(roomCode).get('roundServerStartedAt', null) + duration.value(15, 's')
+              && request.resource.data.stopPressedRound == getRoomData(roomCode).roundIndex
+              && request.resource.data.stopPressedRoundStartedAt == getRoomData(roomCode).get('roundServerStartedAt', null)));
+        allow delete: if isRoomHost(roomCode)
+          || (isAuthenticated()
+            && playerUid == request.auth.uid
+            && resource != null
+            && resource.data.ownerId == request.auth.uid);
+      }
+
+      match /answers/{answerId} {
+        allow get: if isRoomHost(roomCode)
+          || (isRoomPlayer(roomCode)
+            && roomExists(roomCode)
+            && ((resource == null && answerId == string(getRoomData(roomCode).roundIndex) + '_' + request.auth.uid)
+              || (resource != null && resource.data.ownerId == request.auth.uid)
+              || getRoomData(roomCode).phase in ['REVIEW', 'SCOREBOARD', 'PODIUM']));
+        allow list: if isRoomHost(roomCode)
+          || (isRoomPlayer(roomCode)
+            && roomExists(roomCode)
+            && (resource.data.ownerId == request.auth.uid
+              || getRoomData(roomCode).phase in ['REVIEW', 'SCOREBOARD', 'PODIUM']));
+        allow create: if isRoomPlayer(roomCode)
+          && roomExists(roomCode)
+          && request.resource.data.ownerId == request.auth.uid
+          && getRoomData(roomCode).phase in ['PLAYING', 'STOP_COUNTDOWN']
+          && request.resource.data.roundIndex == getRoomData(roomCode).roundIndex
+          && isValidAnswerSheet(
+            request.resource.data,
+            roomCode,
+            answerId,
+            getRoomData(roomCode).settings.categories.size()
+          );
+        allow update: if isRoomPlayer(roomCode)
+          && roomExists(roomCode)
+          && resource.data.ownerId == request.auth.uid
+          && areImmutableFieldsUnchanged(['ownerId', 'roomCode', 'roundIndex'])
+          && request.resource.data.updatedAt >= resource.data.updatedAt
+          && getRoomData(roomCode).phase in ['PLAYING', 'STOP_COUNTDOWN']
+          && resource.data.roundIndex == getRoomData(roomCode).roundIndex
+          && isValidAnswerSheet(
+            request.resource.data,
+            roomCode,
+            answerId,
+            getRoomData(roomCode).settings.categories.size()
+          );
+        allow delete: if isRoomHost(roomCode);
+      }
+
+      match /challenges/{challengeId} {
+        allow get, list: if isRoomMember(roomCode);
+        allow create: if isRoomMember(roomCode)
+          && roomExists(roomCode)
+          && getRoomData(roomCode).phase == 'REVIEW'
+          && getRoomData(roomCode).review.activeChallengeId == null
+          && getRoomData(roomCode).review.categoryIndex < getRoomData(roomCode).settings.categories.size()
+          && request.resource.data.ownerId == request.auth.uid
+          && request.resource.data.roundIndex == getRoomData(roomCode).roundIndex
+          && request.resource.data.categoryId == getRoomData(roomCode).settings.categories[getRoomData(roomCode).review.categoryIndex].id
+          && request.resource.data.status == 'open'
+          && isValidChallenge(request.resource.data, roomCode, challengeId)
+          && isCallerNameMatched(roomCode, request.resource.data.raisedByName)
+          && isTargetWordVerified(
+            roomCode,
+            request.resource.data.roundIndex,
+            request.resource.data.targetUid,
+            request.resource.data.categoryId,
+            request.resource.data.targetWord
+          )
+          && isLinkTargetVerified(
+            roomCode,
+            request.resource.data.roundIndex,
+            request.resource.data.kind,
+            request.resource.data.linkWithUid,
+            request.resource.data.categoryId
+          );
+        allow update: if isRoomHost(roomCode)
+          && areImmutableFieldsUnchanged([
+            'ownerId', 'raisedByName', 'roomCode', 'roundIndex', 'categoryId',
+            'targetUid', 'targetWord', 'kind', 'linkWithUid', 'createdAt'
+          ])
+          && resource.data.status == 'open'
+          && request.resource.data.status == 'resolved'
+          && isValidChallenge(request.resource.data, roomCode, challengeId);
+        allow delete: if isRoomHost(roomCode);
+      }
+
+      match /votes/{voteId} {
+        allow get, list: if isRoomMember(roomCode);
+        allow create: if isRoomPlayer(roomCode)
+          && roomExists(roomCode)
+          && getRoomData(roomCode).phase == 'REVIEW'
+          && getRoomData(roomCode).review.activeChallengeId == request.resource.data.challengeId
+          && request.resource.data.ownerId == request.auth.uid
+          && isValidVote(request.resource.data, roomCode, voteId)
+          && exists(challengePath(roomCode, request.resource.data.challengeId))
+          && get(challengePath(roomCode, request.resource.data.challengeId)).data.status == 'open'
+          && get(challengePath(roomCode, request.resource.data.challengeId)).data.roundIndex == getRoomData(roomCode).roundIndex
+          && (get(challengePath(roomCode, request.resource.data.challengeId)).data.kind != 'objection'
+            || get(challengePath(roomCode, request.resource.data.challengeId)).data.targetUid != request.auth.uid);
+        allow update: if false;
+        allow delete: if isRoomHost(roomCode);
+      }
+    }
+  }
+}

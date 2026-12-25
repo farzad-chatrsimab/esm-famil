@@ -1,0 +1,319 @@
+{
+  "entities": {
+    "Room": {
+      "title": "Game Room",
+      "description": "An active Jackbox-style Esm Famil party room hosted on a TV/laptop and joined by phone controllers.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "description": "4-character uppercase join code.",
+          "maxLength": 4,
+          "pattern": "^[A-Z2-9]{4}$"
+        },
+        "hostUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the room host.",
+          "maxLength": 128
+        },
+        "hostName": {
+          "type": "string",
+          "description": "Display name of the host.",
+          "maxLength": 40
+        },
+        "phase": {
+          "type": "string",
+          "description": "Current game state machine phase.",
+          "enum": ["LOBBY", "SPINNING", "PLAYING", "STOP_COUNTDOWN", "REVIEW", "SCOREBOARD", "PODIUM"]
+        },
+        "settings": {
+          "type": "object",
+          "description": "Room gameplay configuration (language mode, 2..12 categories, 1..15 rounds, 15..300s timer, allowStopButton)."
+        },
+        "roundIndex": {
+          "type": "integer",
+          "description": "Current 0-based round number."
+        },
+        "usedLetters": {
+          "type": "array",
+          "description": "Letter IDs already played in this match (max 20)."
+        },
+        "currentLetter": {
+          "type": "object",
+          "description": "Selected letter metadata for the current round, or null in LOBBY."
+        },
+        "roundStartedAt": {
+          "type": "integer",
+          "description": "Epoch ms when the active round began."
+        },
+        "roundServerStartedAt": {
+          "type": "string",
+          "description": "Authoritative Firestore server timestamp when PLAYING started (used for 15-second STOP unlock), or null."
+        },
+        "roundEndsAt": {
+          "type": "integer",
+          "description": "Epoch ms when the active round timer or 5s STOP countdown expires."
+        },
+        "stoppedByUid": {
+          "type": "string",
+          "description": "UID of the player who triggered STOP.",
+          "maxLength": 128
+        },
+        "stoppedByName": {
+          "type": "string",
+          "description": "Nickname of the player who triggered STOP.",
+          "maxLength": 40
+        },
+        "review": {
+          "type": "object",
+          "description": "Category-by-category review state including overrides, pipe-delimited duplicate links, activeChallengeId (<= 450), challengeEndsAt, and lastVerdict."
+        },
+        "scores": {
+          "type": "object",
+          "description": "Map of player UID to cumulative game score (max 12 players)."
+        },
+        "roundScores": {
+          "type": "object",
+          "description": "Map of player UID to points earned in the latest reviewed round (max 12 players)."
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Epoch ms when the room was created."
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Epoch ms of the last host state update."
+        }
+      },
+      "required": [
+        "roomCode",
+        "hostUid",
+        "hostName",
+        "phase",
+        "settings",
+        "roundIndex",
+        "usedLetters",
+        "currentLetter",
+        "roundStartedAt",
+        "roundServerStartedAt",
+        "roundEndsAt",
+        "stoppedByUid",
+        "stoppedByName",
+        "review",
+        "scores",
+        "roundScores",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Player": {
+      "title": "Room Player",
+      "description": "A player controller joined to a game room.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the player.",
+          "maxLength": 128
+        },
+        "roomCode": {
+          "type": "string",
+          "description": "Room code this player belongs to.",
+          "maxLength": 4,
+          "pattern": "^[A-Z2-9]{4}$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Player nickname (supports Farsi and Latin text).",
+          "maxLength": 24
+        },
+        "avatarId": {
+          "type": "string",
+          "description": "Selected 8-bit pixel avatar identifier.",
+          "maxLength": 24
+        },
+        "ready": {
+          "type": "boolean",
+          "description": "Whether the player is ready to advance."
+        },
+        "stopPressedRound": {
+          "type": "integer",
+          "description": "Round index where the player pressed the STOP button, or -1."
+        },
+        "stopPressedRoundStartedAt": {
+          "type": "string",
+          "description": "Server timestamp of the exact round instance where the player pressed STOP, or null."
+        },
+        "joinedAt": {
+          "type": "integer",
+          "description": "Epoch ms when the player joined."
+        }
+      },
+      "required": ["ownerId", "roomCode", "name", "avatarId", "ready", "stopPressedRound", "stopPressedRoundStartedAt", "joinedAt"]
+    },
+    "AnswerSheet": {
+      "title": "Round Answer Sheet",
+      "description": "A player's submitted words for a single round.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the submitting player.",
+          "maxLength": 128
+        },
+        "roomCode": {
+          "type": "string",
+          "description": "Room code.",
+          "maxLength": 4,
+          "pattern": "^[A-Z2-9]{4}$"
+        },
+        "roundIndex": {
+          "type": "integer",
+          "description": "0-based round index."
+        },
+        "entries": {
+          "type": "object",
+          "description": "Map of categoryId (<= 48 chars) to non-empty answer string (<= 80 chars), max 12 entries."
+        },
+        "submitted": {
+          "type": "boolean",
+          "description": "Whether the player finalized submission for the round."
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Epoch ms of last answer sync."
+        }
+      },
+      "required": ["ownerId", "roomCode", "roundIndex", "entries", "submitted", "updatedAt"]
+    },
+    "Challenge": {
+      "title": "Courtroom Challenge",
+      "description": "An OBJECTION or Same-Word link request raised by a room member during review.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the member who raised the challenge.",
+          "maxLength": 128
+        },
+        "raisedByName": {
+          "type": "string",
+          "description": "Display name of the challenger.",
+          "maxLength": 40
+        },
+        "roomCode": {
+          "type": "string",
+          "description": "Room code.",
+          "maxLength": 4,
+          "pattern": "^[A-Z2-9]{4}$"
+        },
+        "roundIndex": {
+          "type": "integer",
+          "description": "0-based round index."
+        },
+        "categoryId": {
+          "type": "string",
+          "description": "Category ID being reviewed.",
+          "maxLength": 48
+        },
+        "targetUid": {
+          "type": "string",
+          "description": "UID of the player whose answer is challenged.",
+          "maxLength": 128
+        },
+        "targetWord": {
+          "type": "string",
+          "description": "The exact trimmed answer text under review.",
+          "maxLength": 80
+        },
+        "kind": {
+          "type": "string",
+          "description": "Type of courtroom action.",
+          "enum": ["objection", "same_word"]
+        },
+        "linkWithUid": {
+          "type": "string",
+          "description": "UID of the second player when proposing a Same-Word link, or empty string for objection.",
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "description": "Lifecycle status of the challenge.",
+          "enum": ["open", "resolved"]
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Epoch ms when the challenge was raised."
+        }
+      },
+      "required": [
+        "ownerId",
+        "raisedByName",
+        "roomCode",
+        "roundIndex",
+        "categoryId",
+        "targetUid",
+        "targetWord",
+        "kind",
+        "linkWithUid",
+        "status",
+        "createdAt"
+      ]
+    },
+    "Vote": {
+      "title": "Courtroom Vote",
+      "description": "A player's thumbs-up or thumbs-down vote on an active courtroom challenge.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the voter.",
+          "maxLength": 128
+        },
+        "roomCode": {
+          "type": "string",
+          "description": "Room code.",
+          "maxLength": 4,
+          "pattern": "^[A-Z2-9]{4}$"
+        },
+        "challengeId": {
+          "type": "string",
+          "description": "Deterministic ID of the active challenge being voted on.",
+          "maxLength": 450
+        },
+        "decision": {
+          "type": "string",
+          "description": "Vote verdict: accept (counts / link) or reject (nope).",
+          "enum": ["accept", "reject"]
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Epoch ms when the vote was cast."
+        }
+      },
+      "required": ["ownerId", "roomCode", "challengeId", "decision", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomCode}": {
+      "schema": "Room",
+      "description": "Active Jackbox game rooms managed by their host and wiped when the match ends."
+    },
+    "/rooms/{roomCode}/players/{playerUid}": {
+      "schema": "Player",
+      "description": "Players connected to a room."
+    },
+    "/rooms/{roomCode}/answers/{answerId}": {
+      "schema": "AnswerSheet",
+      "description": "Per-round word sheets submitted by each player."
+    },
+    "/rooms/{roomCode}/challenges/{challengeId}": {
+      "schema": "Challenge",
+      "description": "OBJECTION and Same-Word challenges raised during category review."
+    },
+    "/rooms/{roomCode}/votes/{voteId}": {
+      "schema": "Vote",
+      "description": "Individual family court votes on active challenges."
+    }
+  }
+}
