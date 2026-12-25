@@ -1,10 +1,29 @@
 {
   "name": "esm-famil-arcade",
-  "private": true,
   "version": "1.0.0",
+  "description": "8-bit retro Jackbox-style multiplayer Esm Famil party game for TV and phones with multilingual letter decks, 15/10/5 scoring, and live Family Court voting.",
+  "homepage": "https://esm-famil-arcade.cloud.run",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/farzad-chatrsimab/esm-famil.git"
+  },
+  "license": "MIT",
+  "keywords": [
+    "esm-famil",
+    "party-game",
+    "jackbox",
+    "8-bit",
+    "retro",
+    "multiplayer",
+    "react",
+    "firebase",
+    "firestore"
+  ],
+  "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
     "start": "node server.js",
     "lint:rules": "npx eslint firestore.rules"

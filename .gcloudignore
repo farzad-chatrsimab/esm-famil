@@ -1,4 +1,9 @@
 .git/
+.github/
+docs/
+README.md
+CONTRIBUTING.md
+LICENSE
 .env*
 .next/cache/
 node_modules/.cache/
